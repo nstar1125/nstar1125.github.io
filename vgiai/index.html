@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4DGS Viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px/1.5 system-ui, sans-serif; color: #ddd; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 12px; top: 10px; background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 8px; user-select: none; }
+  #hud b { color: #fff; }
+  #bar { position: fixed; left: 12px; right: 12px; bottom: 64px; display: flex; gap: 10px; align-items: center; }
+  #bar input { flex: 1; }
+  #bar button { background: #222; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; pointer-events: none; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="hud">
+  <b>4DGS viewer</b> <span id="stat"></span><br>
+  Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset<br>
+  Quest: <b>Enter VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause
+</div>
+<div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
+<div id="msg">Loading&hellip;</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+const params = new URLSearchParams(location.search);
+const SCENE = params.get('scene') || 'karina';
+const FPS = 20;                       // floats per splat
+const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------- sort worker: depth order of the splats alive at time t
+const workerSrc = `
+let pos, vel, t0, ts, gate, op, N = 0, depth, order, counts = new Uint32Array(65536);
+onmessage = e => {
+  const m = e.data;
+  if (m.init) { ({pos, vel, t0, ts, gate, op} = m); N = t0.length; depth = new Float32Array(N); order = new Uint32Array(N); return; }
+  const [dx, dy, dz] = m.dir, t = m.t;
+  let n = 0, lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < N; i++) {
+    const dt = t - t0[i], u = dt / ts[i];
+    const a = op[i] * (gate[i] + (1 - gate[i]) * Math.exp(-0.5 * u * u));
+    if (a < 0.004) continue;
+    const d = (pos[3*i] + vel[3*i] * dt) * dx + (pos[3*i+1] + vel[3*i+1] * dt) * dy + (pos[3*i+2] + vel[3*i+2] * dt) * dz;
+    depth[n] = d; order[n++] = i;
+    if (d < lo) lo = d; if (d > hi) hi = d;
+  }
+  // counting sort, far (large d along the view direction) first
+  const out = new Float32Array(n), s = 65535 / Math.max(hi - lo, 1e-6), key = new Uint16Array(n);
+  counts.fill(0);
+  for (let i = 0; i < n; i++) { const k = 65535 - ((depth[i] - lo) * s | 0); key[i] = k; counts[k]++; }
+  let acc = 0; for (let k = 0; k < 65536; k++) { const c = counts[k]; counts[k] = acc; acc += c; }
+  for (let i = 0; i < n; i++) out[counts[key[i]]++] = order[i];
+  postMessage({ index: out, n, t }, [out.buffer]);
+};`;
+const worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
+
+function halfToFloat(h) {               // IEEE 754 binary16 -> number
+  const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 31, f = h & 1023;
+  if (e === 0) return s * f * 5.960464477539063e-8;
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * (1 + f / 1024) * Math.pow(2, e - 15);
+}
+
+// ---------------------------------------------------------------- renderer
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 1);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 100);
+const rig = new THREE.Group();          // moved by WASD / thumbsticks; the XR head is relative to it
+rig.add(camera); scene.add(rig);
+const grid = new THREE.GridHelper(10, 20, 0x555555, 0x2a2a2a);
+scene.add(grid);
+
+const vert = `precision highp float; precision highp sampler2D;
+uniform mat4 modelViewMatrix, projectionMatrix;
+uniform sampler2D data; uniform float texW; uniform float time; uniform vec2 pixel;   // pixel = 2 / viewport size
+in vec3 position; in float splat;
+out vec4 vColor; out vec2 vPos;
+vec4 texel(float i, int k) { int j = int(i) * 5 + k; int w = int(texW); return texelFetch(data, ivec2(j % w, j / w), 0); }
+void main() {
+  vec4 a = texel(splat, 0), b = texel(splat, 1), c = texel(splat, 2), d = texel(splat, 3), e = texel(splat, 4);
+  float dt = time - a.w, u = dt / b.w;
+  float alpha = d.w * (d.z + (1.0 - d.z) * exp(-0.5 * u * u));
+  vec4 cam = modelViewMatrix * vec4(a.xyz + b.xyz * dt, 1.0);
+  vec4 clip = projectionMatrix * cam;
+  gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+  if (alpha < 0.004 || clip.w < 0.05 || abs(clip.x) > 1.3 * clip.w || abs(clip.y) > 1.3 * clip.w) return;
+  mat3 S = mat3(c.x, c.y, c.z, c.y, c.w, d.x, c.z, d.x, d.y) * 1e-4;            // world covariance, m^2
+  float fx = projectionMatrix[0][0], fy = projectionMatrix[1][1], z = -cam.z;
+  // d(ndc)/d(camera xyz): x_ndc = fx x / z', y_ndc = fy y / z', z' = -z_cam (ignores an off-centre projection)
+  mat3 J = mat3(fx / z, 0.0, 0.0,   0.0, fy / z, 0.0,   fx * cam.x / (z * z), fy * cam.y / (z * z), 0.0);
+  mat3 Tm = J * mat3(modelViewMatrix);
+  mat3 V = Tm * S * transpose(Tm);
+  float cxx = V[0][0] + 0.3 * pixel.x * pixel.x, cyy = V[1][1] + 0.3 * pixel.y * pixel.y, cxy = V[0][1];
+  float mid = 0.5 * (cxx + cyy), rad = length(vec2(0.5 * (cxx - cyy), cxy));
+  float l1 = mid + rad, l2 = max(mid - rad, 1e-12);
+  vec2 dia = normalize(vec2(cxy, l1 - cxx) + vec2(1e-12, 0.0));
+  vec2 major = min(sqrt(2.0 * l1), 0.6) * dia, minor = min(sqrt(2.0 * l2), 0.6) * vec2(-dia.y, dia.x);
+  vColor = vec4(e.rgb, alpha); vPos = position.xy;
+  vec2 ctr = clip.xy / clip.w;
+  gl_Position = vec4(ctr + position.x * major + position.y * minor, clip.z / clip.w, 1.0);
+}`;
+const frag = `precision highp float;
+in vec4 vColor; in vec2 vPos; out vec4 o;
+void main() {
+  float A = -dot(vPos, vPos);
+  if (A < -4.0) discard;
+  float B = exp(A) * vColor.a;
+  o = vec4(vColor.rgb * B, B);
+}`;
+
+let mesh, meta, indexAttr, uniforms, duration = 1, sorting = false, lastSort = { t: -1, dir: new THREE.Vector3() };
+const MAXDRAW = { n: 0 };
+
+async function load() {
+  meta = await (await fetch(`data/${SCENE}.json`)).json();
+  const buf = await (await fetch(`data/${SCENE}.bin`)).arrayBuffer();
+  const h = new Uint16Array(buf), N = meta.count;
+  duration = meta.duration;
+  // GPU: RGBA16F texture, 5 texels per splat
+  const texW = 4000, texH = Math.ceil(N * 5 / texW);
+  const tdata = new Uint16Array(texW * texH * 4); tdata.set(h.subarray(0, N * FPS));
+  const tex = new THREE.DataTexture(tdata, texW, texH, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.internalFormat = 'RGBA16F'; tex.minFilter = tex.magFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.needsUpdate = true;
+  // CPU copies for the sort worker
+  const pos = new Float32Array(3 * N), vel = new Float32Array(3 * N), t0 = new Float32Array(N), ts = new Float32Array(N),
+        gate = new Float32Array(N), op = new Float32Array(N);
+  const lut = new Float32Array(65536); for (let i = 0; i < 65536; i++) lut[i] = halfToFloat(i);
+  for (let i = 0, o = 0; i < N; i++, o += FPS) {
+    pos[3*i] = lut[h[o]]; pos[3*i+1] = lut[h[o+1]]; pos[3*i+2] = lut[h[o+2]]; t0[i] = lut[h[o+3]];
+    vel[3*i] = lut[h[o+4]]; vel[3*i+1] = lut[h[o+5]]; vel[3*i+2] = lut[h[o+6]]; ts[i] = lut[h[o+7]];
+    gate[i] = lut[h[o+14]]; op[i] = lut[h[o+15]];
+  }
+  worker.postMessage({ init: true, pos, vel, t0, ts, gate, op }, [pos.buffer, vel.buffer, t0.buffer, ts.buffer, gate.buffer, op.buffer]);
+
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-2, -2, 0, 2, -2, 0, 2, 2, 0, -2, 2, 0]), 3));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  indexAttr = new THREE.InstancedBufferAttribute(new Float32Array(N), 1); indexAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('splat', indexAttr);
+  geo.instanceCount = 0;
+  uniforms = { data: { value: tex }, texW: { value: texW }, time: { value: 0 }, pixel: { value: new THREE.Vector2(2 / innerWidth, 2 / innerHeight) } };
+  mesh = new THREE.Mesh(geo, new THREE.RawShaderMaterial({
+    vertexShader: vert, fragmentShader: frag, uniforms, glslVersion: THREE.GLSL3, transparent: true, side: THREE.DoubleSide, depthTest: false, depthWrite: false,
+    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor }));
+  mesh.frustumCulled = false; mesh.renderOrder = 10;
+  scene.add(mesh);
+  $('seek').max = duration; resetView();
+  $('msg').style.display = 'none';
+  window.__viewer = { meta, camera, rig, state, renderer, mesh, uniforms, setTime: t => { state.t = t; state.playing = false; } };
+}
+
+worker.onmessage = e => {
+  const { index, n, t } = e.data;
+  indexAttr.array.set(index); indexAttr.clearUpdateRanges?.(); indexAttr.addUpdateRange?.(0, n); indexAttr.needsUpdate = true;
+  mesh.geometry.instanceCount = n; MAXDRAW.n = n; sorting = false; state.sorted = t;
+};
+
+// ---------------------------------------------------------------- time + controls
+const state = { t: 0, playing: !params.has('paused'), dir: 1, pingpong: params.get('loop') !== 'repeat', yaw: 0, pitch: 0, sorted: -1 };
+if (params.has('t')) state.t = parseFloat(params.get('t'));
+const keys = {};
+function resetView() {
+  const c = meta.center;                 // start 3 m in front of the person, on the recording camera's side
+  const cam = new THREE.Vector3(meta.camera0_c2w[0][3], 0, meta.camera0_c2w[2][3]);
+  const dir = cam.sub(new THREE.Vector3(c[0], 0, c[2])).normalize();
+  rig.position.set(c[0] + 3.5 * dir.x, 0, c[2] + 3.5 * dir.z);
+  state.yaw = Math.atan2(dir.x, dir.z); state.pitch = renderer.xr.isPresenting ? 0 : -0.15;
+  grid.position.set(c[0], 0, c[2]);
+}
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') { togglePlay(); e.preventDefault(); }
+  if (e.code === 'KeyL') state.pingpong = !state.pingpong;
+  if (e.code === 'KeyR') resetView();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+let drag = false;
+renderer.domElement.addEventListener('pointerdown', e => { drag = true; renderer.domElement.setPointerCapture(e.pointerId); });
+renderer.domElement.addEventListener('pointerup', () => drag = false);
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!drag) return;
+  state.yaw -= e.movementX * 0.003; state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch - e.movementY * 0.003));
+});
+renderer.domElement.addEventListener('wheel', e => { const f = new THREE.Vector3(); camera.getWorldDirection(f); rig.position.addScaledVector(f, -e.deltaY * 0.002); });
+function togglePlay() { state.playing = !state.playing; $('play').textContent = state.playing ? 'Pause' : 'Play'; }
+$('play').textContent = state.playing ? 'Pause' : 'Play';
+$('play').onclick = togglePlay;
+$('seek').oninput = e => { state.t = parseFloat(e.target.value); };
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = 'none'; state.pitch = 0; });
+renderer.xr.addEventListener('sessionend', () => { $('hud').style.display = ''; $('bar').style.display = 'flex'; });
+
+let trig = false, snap = false;
+function xrInput(dt) {
+  const s = renderer.xr.getSession(); if (!s) return;
+  const head = new THREE.Vector3(); renderer.xr.getCamera().getWorldDirection(head); head.y = 0; head.normalize();
+  const right = new THREE.Vector3(-head.z, 0, head.x);
+  let pressed = false;
+  for (const src of s.inputSources) {
+    const gp = src.gamepad; if (!gp) continue;
+    const x = gp.axes[2] || 0, y = gp.axes[3] || 0;
+    if (src.handedness === 'left') {                       // move in the direction the head faces
+      if (Math.abs(x) > 0.15) rig.position.addScaledVector(right, x * 1.5 * dt);
+      if (Math.abs(y) > 0.15) rig.position.addScaledVector(head, -y * 1.5 * dt);
+    } else {                                               // snap turn about the head, up / down
+      if (Math.abs(x) > 0.6 && !snap) {
+        const p = new THREE.Vector3(); renderer.xr.getCamera().getWorldPosition(p);
+        const ang = -Math.sign(x) * Math.PI / 6;
+        rig.position.sub(p).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(p); state.yaw += ang; snap = true;
+      }
+      if (Math.abs(x) < 0.3) snap = false;
+      if (Math.abs(y) > 0.3) rig.position.y -= y * 1.0 * dt;
+    }
+    if (gp.buttons[0]?.pressed) pressed = true;
+  }
+  if (pressed && !trig) togglePlay();
+  trig = pressed;
+}
+
+const clock = new THREE.Clock(), tmpDir = new THREE.Vector3(), fwd = new THREE.Vector3(), rgt = new THREE.Vector3();
+let frames = 0, fpsT = 0, fpsV = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (!mesh) return;
+  const xr = renderer.xr.isPresenting;
+  rig.rotation.set(0, state.yaw, 0);
+  if (xr) xrInput(dt);
+  else {
+    camera.position.set(0, 1.5, 0); camera.rotation.set(state.pitch, 0, 0, 'YXZ');
+    const v = (keys.ShiftLeft || keys.ShiftRight ? 4 : 1.5) * dt;
+    camera.getWorldDirection(fwd); rgt.crossVectors(fwd, camera.up).normalize();
+    if (keys.KeyW) rig.position.addScaledVector(fwd, v);
+    if (keys.KeyS) rig.position.addScaledVector(fwd, -v);
+    if (keys.KeyD) rig.position.addScaledVector(rgt, v);
+    if (keys.KeyA) rig.position.addScaledVector(rgt, -v);
+    if (keys.KeyE) rig.position.y += v;
+    if (keys.KeyQ) rig.position.y -= v;
+  }
+  if (state.playing) {
+    state.t += state.dir * dt;
+    if (state.pingpong) { if (state.t > duration) { state.t = duration; state.dir = -1; } if (state.t < 0) { state.t = 0; state.dir = 1; } }
+    else { state.dir = 1; if (state.t > duration) state.t = 0; }
+  }
+  uniforms.time.value = state.t;
+  // sort for the current time and view direction (one request in flight)
+  scene.updateMatrixWorld();
+  const cam = xr ? renderer.xr.getCamera() : camera;
+  cam.getWorldDirection(tmpDir);
+  if (!sorting && (Math.abs(state.t - lastSort.t) > 1e-4 || tmpDir.dot(lastSort.dir) < 0.9995)) {
+    sorting = true; lastSort.t = state.t; lastSort.dir.copy(tmpDir);
+    worker.postMessage({ t: state.t, dir: [tmpDir.x, tmpDir.y, tmpDir.z] });
+  }
+  if (xr) { const vp = renderer.xr.getCamera().cameras[0]?.viewport; if (vp) uniforms.pixel.value.set(2 / vp.z, 2 / vp.w); }
+  else { const s = renderer.getDrawingBufferSize(new THREE.Vector2()); uniforms.pixel.value.set(2 / s.x, 2 / s.y); }
+  renderer.render(scene, camera);
+  frames++; fpsT += dt;
+  if (fpsT > 0.5) { fpsV = frames / fpsT; frames = 0; fpsT = 0; }
+  if (!xr) {
+    $('seek').value = state.t; $('tlabel').textContent = state.t.toFixed(2) + ' s';
+    $('stat').textContent = `· ${meta.scene} · ${MAXDRAW.n.toLocaleString()} / ${meta.count.toLocaleString()} splats · ${fpsV.toFixed(0)} fps · ${state.pingpong ? 'ping-pong' : 'repeat'}`;
+  }
+});
+load().catch(e => { $('msg').textContent = 'Failed to load: ' + e.message; console.error(e); });
+</script>
+</body>
+</html>

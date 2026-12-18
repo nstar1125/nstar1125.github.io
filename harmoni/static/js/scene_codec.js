@@ -2,7 +2,7 @@
 // No dependencies. Needs DecompressionStream (Chrome 80+, Firefox 113+, Safari 16.4+).
 //
 //   import { loadScene } from './scene_codec.js';
-//   const scene = await loadScene('./static/data/egobody_s8/scene.bin', (fraction) => { ... });
+//   const scene = await loadScene('./static/data/egobody_s8/scene_15fps.bin', (fraction) => { ... });
 //
 // Result (metres, y up, floor at y = 0, cameras look down their -z):
 //   scene.fps, scene.frameCount

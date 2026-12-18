@@ -1,18 +1,11 @@
 # egobody_s8 — packed scene for the interactive viewer
 
-Each file holds the whole sequence: the ball-passing clip shown as `egobody_s8` on the page
+`scene_15fps.bin` holds the whole sequence: the ball-passing clip shown as `egobody_s8` on the page
 (EgoBody `recording_20220215_S21_S22_01`, 3 Kinect views, source frames 4151–4396; HARMONI demo folder
 `demo_egobody/egobody_scene9`).
 
-| File | Frames | Size |
-| --- | --- | --- |
-| `scene_30fps.bin` | 246 at 30 fps (every source frame) | 6.1 MB |
-| `scene_15fps.bin` | 123 at 15 fps (every 2nd source frame) — the one the page loads | 4.2 MB |
-| `scene.bin` | 50 at 6 fps (every 5th source frame) | 2.9 MB |
-
-All cover the same 8.2 s, in the same world frame, in the same format. The 15 fps file is the 30 fps reconstruction with every 2nd frame;
-the 6 fps file is a separate reconstruction that agrees with it to about a centimetre.
-Of the 6.1 MB, 1.5 MB is the point cloud and 4.6 MB the people.
+It is 4.2 MB: 123 frames at 15 fps (every 2nd frame of the 30 fps reconstruction), 8.2 s.
+The 30 fps (6.1 MB) and 6 fps (2.9 MB) versions were removed from the site; see Rebuilding to make them again.
 
 | Part | Content |
 | --- | --- |

@@ -24,7 +24,7 @@
 <div id="hud">
   <b>4DGS viewer</b> <span id="stat"></span><br>
   Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset, <b>Orbit</b> slider: 360&deg; around the person, <b>drag the floor ring</b> to move the person<br>
-  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick orbit / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave &middot; hold trigger on the floor ring to drag the person
+  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick turn the person / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave &middot; hold trigger on the floor ring to drag the person, on the ROTATE slider to turn them
 </div>
 <div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
 <div id="bar2"><span>Orbit</span><input id="orbit" type="range" min="0" max="360" step="0.5" value="0"><span id="olabel">0&deg;</span></div>
@@ -89,7 +89,7 @@ const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.5, 64), new THREE.Mes
 const ringHit = new THREE.Mesh(new THREE.CircleGeometry(0.6, 32), new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide }));
 ring.rotation.x = ringHit.rotation.x = -Math.PI / 2; ring.visible = false; stage.add(ring, ringHit);
 const floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), grab = { ctrl: null, mouse: false, last: new THREE.Vector3() };
-function ctr() { return [meta.center[0] + stage.position.x, meta.center[1], meta.center[2] + stage.position.z]; }   // person centre, world
+function ctr() { return [stage.position.x, meta.center[1], stage.position.z]; }   // person centre, world (the stage's pivot)
 function floorPoint(ray, out) { return ray.intersectPlane(floor, out) && out.distanceTo(ray.origin) < 15 ? out : null; }
 function dragStage(ray) {               // move the stage by the motion of the ray's floor point
   const p = floorPoint(ray, new THREE.Vector3()); if (!p) return;
@@ -106,6 +106,27 @@ const exitPanel = (() => {
                            new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, side: THREE.DoubleSide }));
   m.visible = false; m.renderOrder = 20; m.material.depthTest = false; scene.add(m); return m;
 })();
+// XR "ROTATE" slider under the EXIT panel: point at it and hold the trigger to turn the person 0..360 deg about their centre
+const rotPanel = (() => {
+  const g = new THREE.Group(), W = 0.5;
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 64; const x = cv.getContext('2d');
+  x.fillStyle = '#fff'; x.font = 'bold 40px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('ROTATE 360\u00b0', 256, 34);
+  const mk = (geo, mat) => { const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthTest: false, ...mat })); m.renderOrder = 20; g.add(m); return m; };
+  mk(new THREE.PlaneGeometry(W + 0.1, 0.16), { color: 0x141414, opacity: 0.85 });
+  mk(new THREE.PlaneGeometry(0.4, 0.05), { map: new THREE.CanvasTexture(cv) }).position.set(0, 0.045, 0.001);
+  mk(new THREE.PlaneGeometry(W, 0.012), { color: 0xaaaaaa }).position.set(0, -0.03, 0.001);
+  g.knob = mk(new THREE.CircleGeometry(0.028, 24), { color: 0xffffff }); g.knob.position.set(-W / 2, -0.03, 0.002); g.knob.renderOrder = 21;
+  g.hit = mk(new THREE.PlaneGeometry(W + 0.1, 0.16), { visible: false });
+  g.W = W; g.visible = false; scene.add(g); return g;
+})();
+function setStageYaw(a) {               // a in [0, 2 pi)
+  stage.rotation.y = a; rotPanel.knob.position.x = (a / (2 * Math.PI) - 0.5) * rotPanel.W;
+}
+function ctrlOnSlider(c) {              // slider value 0..1 under the controller ray, or null
+  if (!rotPanel.visible) return null;
+  const h = (ctrlRay(c), raycaster.intersectObject(rotPanel.hit))[0]; if (!h) return null;
+  return Math.min(1, Math.max(0, rotPanel.worldToLocal(h.point.clone()).x / rotPanel.W + 0.5));
+}
 const raycaster = new THREE.Raycaster(), ctrls = [];
 function ctrlRay(c) { const o = new THREE.Vector3(), d = new THREE.Vector3(0, 0, -1); c.getWorldPosition(o); d.transformDirection(c.matrixWorld); raycaster.set(o, d); return raycaster.ray; }
 function ctrlHitsRing(c) { ctrlRay(c); return raycaster.intersectObject(ringHit).length > 0; }
@@ -121,10 +142,11 @@ for (let i = 0; i < 2; i++) {
                        new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })));
   c.addEventListener('selectstart', () => {
     if (ctrlHitsExit(c)) renderer.xr.getSession()?.end();
+    else if (ctrlOnSlider(c) !== null) grab.slider = c;                                 // hold the trigger on the slider to rotate
     else if (ctrlHitsRing(c) && floorPoint(ctrlRay(c), grab.last)) grab.ctrl = c;      // hold the trigger on the ring to drag
     else togglePlay();
   });
-  c.addEventListener('selectend', () => { if (grab.ctrl === c) grab.ctrl = null; });
+  c.addEventListener('selectend', () => { if (grab.ctrl === c) grab.ctrl = null; if (grab.slider === c) grab.slider = null; });
   rig.add(c); ctrls.push(c);
 }
 
@@ -203,7 +225,8 @@ async function load() {
     blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor }));
   mesh.frustumCulled = false; mesh.renderOrder = 10;
   stage.add(mesh);
-  ring.position.set(meta.center[0], 0.01, meta.center[2]); ringHit.position.copy(ring.position); ring.visible = true;
+  mesh.position.set(-meta.center[0], 0, -meta.center[2]);       // stage origin = the person's centre on the floor
+  ring.position.set(0, 0.01, 0); ringHit.position.copy(ring.position); ring.visible = true;
   $('seek').max = duration; resetView();
   $('msg').style.display = 'none';
   window.__viewer = { meta, camera, rig, stage, ring, state, renderer, mesh, uniforms, setTime: t => { state.t = t; state.playing = false; } };
@@ -223,7 +246,7 @@ function facingDir() {                  // horizontal direction the person faces
   const c = ctr();
   const d = meta.facing ? new THREE.Vector3(meta.facing[0], 0, meta.facing[2])
                         : new THREE.Vector3(meta.camera0_c2w[0][3] - c[0], 0, meta.camera0_c2w[2][3] - c[2]);
-  return d.normalize();
+  return d.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), stage.rotation.y);
 }
 // XR: put the viewer's head 2 m in front of the person, looking at them, wherever the headset is in the room
 function placeXR() {
@@ -239,6 +262,7 @@ function placeXR() {
   const head = new THREE.Vector3(cc[0] + 2 * d.x, 0, cc[2] + 2 * d.z), rightv = new THREE.Vector3(-want.z, 0, want.x);
   exitPanel.position.copy(head).addScaledVector(want, 0.9).addScaledVector(rightv, 0.6); exitPanel.position.y = 1.1;
   exitPanel.lookAt(head.x, 1.4, head.z); exitPanel.visible = true;
+  rotPanel.position.copy(exitPanel.position); rotPanel.position.y -= 0.2; rotPanel.quaternion.copy(exitPanel.quaternion); rotPanel.visible = true;
   return true;
 }
 // rotate the viewer about the vertical axis through the person's centre (position and heading together)
@@ -250,7 +274,7 @@ function orbitBy(ang) {
   $('orbit').value = state.orbit; $('olabel').textContent = state.orbit.toFixed(0) + '\u00b0';
 }
 function resetView() {
-  stage.position.set(0, 0, 0);
+  stage.position.set(meta.center[0], 0, meta.center[2]); setStageYaw(0);
   const c = ctr();                       // start 3 m in front of the person, on the recording camera's side
   const dir = facingDir();
   rig.position.set(c[0] + 3.5 * dir.x, 0, c[2] + 3.5 * dir.z);
@@ -284,7 +308,7 @@ $('seek').oninput = e => { state.t = parseFloat(e.target.value); };
 $('orbit').oninput = e => { if (meta) orbitBy((parseFloat(e.target.value) - state.orbit) * Math.PI / 180); };
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
 renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = $('bar2').style.display = 'none'; state.pitch = 0; state.place = 3; });
-renderer.xr.addEventListener('sessionend', () => { exitPanel.visible = false; $('hud').style.display = ''; $('bar').style.display = $('bar2').style.display = 'flex'; });
+renderer.xr.addEventListener('sessionend', () => { exitPanel.visible = rotPanel.visible = false; grab.ctrl = grab.slider = null; $('hud').style.display = ''; $('bar').style.display = $('bar2').style.display = 'flex'; });
 
 let trig = false;
 function xrInput(dt) {
@@ -299,7 +323,7 @@ function xrInput(dt) {
       if (Math.abs(x) > 0.15) rig.position.addScaledVector(right, x * 1.5 * dt);
       if (Math.abs(y) > 0.15) rig.position.addScaledVector(head, -y * 1.5 * dt);
     } else {                                               // orbit around the person, up / down
-      if (Math.abs(x) > 0.15) orbitBy(x * 1.2 * dt);             // orbit around the person, ~70 deg/s at full tilt
+      if (Math.abs(x) > 0.15) setStageYaw(((stage.rotation.y + x * 1.2 * dt) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI));   // turn the person, ~70 deg/s
       if (Math.abs(y) > 0.3) rig.position.y -= y * 1.0 * dt;
     }
     if (gp.buttons[5]?.pressed) pressed = true;                 // B / Y
@@ -316,6 +340,8 @@ renderer.setAnimationLoop(() => {
   const xr = renderer.xr.isPresenting;
   rig.rotation.set(0, state.yaw, 0);
   if (xr) { exitPanel.material.color.set(ctrls.some(ctrlHitsExit) ? 0xffd040 : 0xffffff);
+    if (grab.slider) { const v = ctrlOnSlider(grab.slider); if (v !== null) setStageYaw(v * 2 * Math.PI * 0.9999); }
+    rotPanel.knob.material.color.set(grab.slider || ctrls.some(c => ctrlOnSlider(c) !== null) ? 0xffd040 : 0xffffff);
     if (grab.ctrl) dragStage(ctrlRay(grab.ctrl)); ring.material.color.set(grab.ctrl || ctrls.some(ctrlHitsRing) ? 0xffd040 : 0xffffff); xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
   else {
     camera.position.set(0, 1.5, 0); camera.rotation.set(state.pitch, 0, 0, 'YXZ');
@@ -337,7 +363,7 @@ renderer.setAnimationLoop(() => {
   // sort for the current time and view direction (one request in flight)
   scene.updateMatrixWorld();
   const cam = xr ? renderer.xr.getCamera() : camera;
-  cam.getWorldDirection(tmpDir);
+  cam.getWorldDirection(tmpDir); tmpDir.applyAxisAngle(camera.up, -stage.rotation.y);     // view direction in the stage frame
   if (!sorting && (Math.abs(state.t - lastSort.t) > 1e-4 || tmpDir.dot(lastSort.dir) < 0.9995)) {
     sorting = true; lastSort.t = state.t; lastSort.dir.copy(tmpDir);
     worker.postMessage({ t: state.t, dir: [tmpDir.x, tmpDir.y, tmpDir.z] });

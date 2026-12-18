@@ -23,7 +23,7 @@
 <div id="hud">
   <b>4DGS viewer</b> <span id="stat"></span><br>
   Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset<br>
-  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause
+  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave
 </div>
 <div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
 <div id="msg">Loading&hellip;</div>
@@ -82,6 +82,31 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 100);
 const rig = new THREE.Group();          // moved by WASD / thumbsticks; the XR head is relative to it
 rig.add(camera); scene.add(rig);
+
+// ---------------------------------------------------------------- XR: controllers with a pointing ray, floating EXIT panel
+const exitPanel = (() => {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 96;
+  const g = cv.getContext('2d');
+  g.fillStyle = 'rgba(20,20,20,0.85)'; g.fillRect(0, 0, 256, 96); g.strokeStyle = '#fff'; g.lineWidth = 6; g.strokeRect(3, 3, 250, 90);
+  g.fillStyle = '#fff'; g.font = 'bold 54px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('EXIT', 128, 50);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.12),
+                           new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, side: THREE.DoubleSide }));
+  m.visible = false; m.renderOrder = 20; m.material.depthTest = false; scene.add(m); return m;
+})();
+const raycaster = new THREE.Raycaster(), ctrls = [];
+function ctrlHitsExit(c) {
+  if (!exitPanel.visible) return false;
+  const o = new THREE.Vector3(), d = new THREE.Vector3(0, 0, -1);
+  c.getWorldPosition(o); d.transformDirection(c.matrixWorld);
+  raycaster.set(o, d); return raycaster.intersectObject(exitPanel).length > 0;
+}
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -3)]),
+                       new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })));
+  c.addEventListener('selectstart', () => { if (ctrlHitsExit(c)) renderer.xr.getSession()?.end(); else togglePlay(); });
+  rig.add(c); ctrls.push(c);
+}
 
 const vert = `precision highp float; precision highp sampler2D;
 uniform mat4 modelViewMatrix, projectionMatrix;
@@ -189,6 +214,10 @@ function placeXR() {
   const ang = Math.atan2(f.z * want.x - f.x * want.z, f.x * want.x + f.z * want.z);   // rotation about +Y taking f to want
   rig.position.sub(p).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(p); state.yaw += ang;
   rig.position.x += meta.center[0] + 2 * d.x - p.x; rig.position.z += meta.center[2] + 2 * d.z - p.z; rig.position.y = 0;
+  // EXIT panel: 0.9 m ahead and 0.6 m to the viewer's right, 1.1 m high, turned towards the viewer
+  const head = new THREE.Vector3(meta.center[0] + 2 * d.x, 0, meta.center[2] + 2 * d.z), rightv = new THREE.Vector3(-want.z, 0, want.x);
+  exitPanel.position.copy(head).addScaledVector(want, 0.9).addScaledVector(rightv, 0.6); exitPanel.position.y = 1.1;
+  exitPanel.lookAt(head.x, 1.4, head.z); exitPanel.visible = true;
   return true;
 }
 function resetView() {
@@ -218,7 +247,7 @@ $('play').onclick = togglePlay;
 $('seek').oninput = e => { state.t = parseFloat(e.target.value); };
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
 renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = 'none'; state.pitch = 0; state.place = 3; });
-renderer.xr.addEventListener('sessionend', () => { $('hud').style.display = ''; $('bar').style.display = 'flex'; });
+renderer.xr.addEventListener('sessionend', () => { exitPanel.visible = false; $('hud').style.display = ''; $('bar').style.display = 'flex'; });
 
 let trig = false, snap = false;
 function xrInput(dt) {
@@ -241,9 +270,9 @@ function xrInput(dt) {
       if (Math.abs(x) < 0.3) snap = false;
       if (Math.abs(y) > 0.3) rig.position.y -= y * 1.0 * dt;
     }
-    if (gp.buttons[0]?.pressed) pressed = true;
+    if (gp.buttons[5]?.pressed) pressed = true;                 // B / Y
   }
-  if (pressed && !trig) togglePlay();
+  if (pressed && !trig) s.end();
   trig = pressed;
 }
 
@@ -254,7 +283,7 @@ renderer.setAnimationLoop(() => {
   if (!mesh) return;
   const xr = renderer.xr.isPresenting;
   rig.rotation.set(0, state.yaw, 0);
-  if (xr) { xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
+  if (xr) { exitPanel.material.color.set(ctrls.some(ctrlHitsExit) ? 0xffd040 : 0xffffff); xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
   else {
     camera.position.set(0, 1.5, 0); camera.rotation.set(state.pitch, 0, 0, 'YXZ');
     const v = (keys.ShiftLeft || keys.ShiftRight ? 4 : 1.5) * dt;

@@ -10,7 +10,8 @@
   #hud { position: fixed; left: 12px; top: 10px; background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 8px; user-select: none; }
   #hud b { color: #fff; }
   #bar { position: fixed; left: 12px; right: 12px; bottom: 64px; display: flex; gap: 10px; align-items: center; }
-  #bar input { flex: 1; }
+  #bar input, #bar2 input { flex: 1; }
+  #bar2 { position: fixed; left: 12px; right: 12px; bottom: 100px; display: flex; gap: 10px; align-items: center; }
   #bar button { background: #222; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
   #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; pointer-events: none; }
 </style>
@@ -22,10 +23,11 @@
 <body>
 <div id="hud">
   <b>4DGS viewer</b> <span id="stat"></span><br>
-  Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset<br>
-  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave
+  Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset, <b>Orbit</b> slider: 360&deg; around the person<br>
+  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick orbit / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave
 </div>
 <div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
+<div id="bar2"><span>Orbit</span><input id="orbit" type="range" min="0" max="360" step="0.5" value="0"><span id="olabel">0&deg;</span></div>
 <div id="msg">Loading&hellip;</div>
 <script type="module">
 import * as THREE from 'three';
@@ -195,7 +197,7 @@ worker.onmessage = e => {
 };
 
 // ---------------------------------------------------------------- time + controls
-const state = { t: 0, playing: !params.has('paused'), dir: 1, pingpong: params.get('loop') !== 'repeat', yaw: 0, pitch: 0, sorted: -1 };
+const state = { t: 0, playing: !params.has('paused'), dir: 1, pingpong: params.get('loop') !== 'repeat', yaw: 0, pitch: 0, sorted: -1, orbit: 0 };
 if (params.has('t')) state.t = parseFloat(params.get('t'));
 const keys = {};
 function facingDir() {                  // horizontal direction the person faces (fallback: towards the recording camera)
@@ -220,11 +222,20 @@ function placeXR() {
   exitPanel.lookAt(head.x, 1.4, head.z); exitPanel.visible = true;
   return true;
 }
+// rotate the viewer about the vertical axis through the person's centre (position and heading together)
+function orbitBy(ang) {
+  const c = new THREE.Vector3(meta.center[0], 0, meta.center[2]), y = rig.position.y;
+  rig.position.sub(c).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(c); rig.position.y = y; state.yaw += ang;
+  if (exitPanel.visible) { const h = exitPanel.position.y; exitPanel.position.sub(c).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(c); exitPanel.position.y = h; exitPanel.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), ang); }
+  state.orbit = ((state.orbit + ang * 180 / Math.PI) % 360 + 360) % 360;
+  $('orbit').value = state.orbit; $('olabel').textContent = state.orbit.toFixed(0) + '\u00b0';
+}
 function resetView() {
   const c = meta.center;                 // start 3 m in front of the person, on the recording camera's side
   const dir = facingDir();
   rig.position.set(c[0] + 3.5 * dir.x, 0, c[2] + 3.5 * dir.z);
   state.yaw = Math.atan2(dir.x, dir.z); state.pitch = renderer.xr.isPresenting ? 0 : -0.15;
+  state.orbit = 0; $('orbit').value = 0; $('olabel').textContent = '0\u00b0';
 }
 addEventListener('keydown', e => {
   keys[e.code] = true;
@@ -245,11 +256,12 @@ function togglePlay() { state.playing = !state.playing; $('play').textContent = 
 $('play').textContent = state.playing ? 'Pause' : 'Play';
 $('play').onclick = togglePlay;
 $('seek').oninput = e => { state.t = parseFloat(e.target.value); };
+$('orbit').oninput = e => { if (meta) orbitBy((parseFloat(e.target.value) - state.orbit) * Math.PI / 180); };
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
-renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = 'none'; state.pitch = 0; state.place = 3; });
-renderer.xr.addEventListener('sessionend', () => { exitPanel.visible = false; $('hud').style.display = ''; $('bar').style.display = 'flex'; });
+renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = $('bar2').style.display = 'none'; state.pitch = 0; state.place = 3; });
+renderer.xr.addEventListener('sessionend', () => { exitPanel.visible = false; $('hud').style.display = ''; $('bar').style.display = $('bar2').style.display = 'flex'; });
 
-let trig = false, snap = false;
+let trig = false;
 function xrInput(dt) {
   const s = renderer.xr.getSession(); if (!s) return;
   const head = new THREE.Vector3(); renderer.xr.getCamera().getWorldDirection(head); head.y = 0; head.normalize();
@@ -261,13 +273,8 @@ function xrInput(dt) {
     if (src.handedness === 'left') {                       // move in the direction the head faces
       if (Math.abs(x) > 0.15) rig.position.addScaledVector(right, x * 1.5 * dt);
       if (Math.abs(y) > 0.15) rig.position.addScaledVector(head, -y * 1.5 * dt);
-    } else {                                               // snap turn about the head, up / down
-      if (Math.abs(x) > 0.6 && !snap) {
-        const p = new THREE.Vector3(); renderer.xr.getCamera().getWorldPosition(p);
-        const ang = -Math.sign(x) * Math.PI / 6;
-        rig.position.sub(p).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(p); state.yaw += ang; snap = true;
-      }
-      if (Math.abs(x) < 0.3) snap = false;
+    } else {                                               // orbit around the person, up / down
+      if (Math.abs(x) > 0.15) orbitBy(x * 1.2 * dt);             // orbit around the person, ~70 deg/s at full tilt
       if (Math.abs(y) > 0.3) rig.position.y -= y * 1.0 * dt;
     }
     if (gp.buttons[5]?.pressed) pressed = true;                 // B / Y

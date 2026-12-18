@@ -23,8 +23,8 @@
 <body>
 <div id="hud">
   <b>4DGS viewer</b> <span id="stat"></span><br>
-  Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset, <b>Orbit</b> slider: 360&deg; around the person<br>
-  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick orbit / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave
+  Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset, <b>Orbit</b> slider: 360&deg; around the person, <b>drag the floor ring</b> to move the person<br>
+  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick orbit / up-down &middot; trigger play/pause &middot; point at <b>EXIT</b> + trigger, or <b>B / Y</b>, to leave &middot; hold trigger on the floor ring to drag the person
 </div>
 <div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
 <div id="bar2"><span>Orbit</span><input id="orbit" type="range" min="0" max="360" step="0.5" value="0"><span id="olabel">0&deg;</span></div>
@@ -84,6 +84,17 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 100);
 const rig = new THREE.Group();          // moved by WASD / thumbsticks; the XR head is relative to it
 rig.add(camera); scene.add(rig);
+const stage = new THREE.Group(); scene.add(stage);      // the person (splats + floor ring); dragged by the ring
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.5, 64), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
+const ringHit = new THREE.Mesh(new THREE.CircleGeometry(0.6, 32), new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide }));
+ring.rotation.x = ringHit.rotation.x = -Math.PI / 2; ring.visible = false; stage.add(ring, ringHit);
+const floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), grab = { ctrl: null, mouse: false, last: new THREE.Vector3() };
+function ctr() { return [meta.center[0] + stage.position.x, meta.center[1], meta.center[2] + stage.position.z]; }   // person centre, world
+function floorPoint(ray, out) { return ray.intersectPlane(floor, out) && out.distanceTo(ray.origin) < 15 ? out : null; }
+function dragStage(ray) {               // move the stage by the motion of the ray's floor point
+  const p = floorPoint(ray, new THREE.Vector3()); if (!p) return;
+  stage.position.x += p.x - grab.last.x; stage.position.z += p.z - grab.last.z; grab.last.copy(p);
+}
 
 // ---------------------------------------------------------------- XR: controllers with a pointing ray, floating EXIT panel
 const exitPanel = (() => {
@@ -96,6 +107,8 @@ const exitPanel = (() => {
   m.visible = false; m.renderOrder = 20; m.material.depthTest = false; scene.add(m); return m;
 })();
 const raycaster = new THREE.Raycaster(), ctrls = [];
+function ctrlRay(c) { const o = new THREE.Vector3(), d = new THREE.Vector3(0, 0, -1); c.getWorldPosition(o); d.transformDirection(c.matrixWorld); raycaster.set(o, d); return raycaster.ray; }
+function ctrlHitsRing(c) { ctrlRay(c); return raycaster.intersectObject(ringHit).length > 0; }
 function ctrlHitsExit(c) {
   if (!exitPanel.visible) return false;
   const o = new THREE.Vector3(), d = new THREE.Vector3(0, 0, -1);
@@ -106,7 +119,12 @@ for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -3)]),
                        new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 })));
-  c.addEventListener('selectstart', () => { if (ctrlHitsExit(c)) renderer.xr.getSession()?.end(); else togglePlay(); });
+  c.addEventListener('selectstart', () => {
+    if (ctrlHitsExit(c)) renderer.xr.getSession()?.end();
+    else if (ctrlHitsRing(c) && floorPoint(ctrlRay(c), grab.last)) grab.ctrl = c;      // hold the trigger on the ring to drag
+    else togglePlay();
+  });
+  c.addEventListener('selectend', () => { if (grab.ctrl === c) grab.ctrl = null; });
   rig.add(c); ctrls.push(c);
 }
 
@@ -184,10 +202,11 @@ async function load() {
     blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
     blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor }));
   mesh.frustumCulled = false; mesh.renderOrder = 10;
-  scene.add(mesh);
+  stage.add(mesh);
+  ring.position.set(meta.center[0], 0.01, meta.center[2]); ringHit.position.copy(ring.position); ring.visible = true;
   $('seek').max = duration; resetView();
   $('msg').style.display = 'none';
-  window.__viewer = { meta, camera, rig, state, renderer, mesh, uniforms, setTime: t => { state.t = t; state.playing = false; } };
+  window.__viewer = { meta, camera, rig, stage, ring, state, renderer, mesh, uniforms, setTime: t => { state.t = t; state.playing = false; } };
 }
 
 worker.onmessage = e => {
@@ -201,7 +220,7 @@ const state = { t: 0, playing: !params.has('paused'), dir: 1, pingpong: params.g
 if (params.has('t')) state.t = parseFloat(params.get('t'));
 const keys = {};
 function facingDir() {                  // horizontal direction the person faces (fallback: towards the recording camera)
-  const c = meta.center;
+  const c = ctr();
   const d = meta.facing ? new THREE.Vector3(meta.facing[0], 0, meta.facing[2])
                         : new THREE.Vector3(meta.camera0_c2w[0][3] - c[0], 0, meta.camera0_c2w[2][3] - c[2]);
   return d.normalize();
@@ -215,23 +234,24 @@ function placeXR() {
   const d = facingDir(), want = d.clone().negate();
   const ang = Math.atan2(f.z * want.x - f.x * want.z, f.x * want.x + f.z * want.z);   // rotation about +Y taking f to want
   rig.position.sub(p).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(p); state.yaw += ang;
-  rig.position.x += meta.center[0] + 2 * d.x - p.x; rig.position.z += meta.center[2] + 2 * d.z - p.z; rig.position.y = 0;
+  const cc = ctr(); rig.position.x += cc[0] + 2 * d.x - p.x; rig.position.z += cc[2] + 2 * d.z - p.z; rig.position.y = 0;
   // EXIT panel: 0.9 m ahead and 0.6 m to the viewer's right, 1.1 m high, turned towards the viewer
-  const head = new THREE.Vector3(meta.center[0] + 2 * d.x, 0, meta.center[2] + 2 * d.z), rightv = new THREE.Vector3(-want.z, 0, want.x);
+  const head = new THREE.Vector3(cc[0] + 2 * d.x, 0, cc[2] + 2 * d.z), rightv = new THREE.Vector3(-want.z, 0, want.x);
   exitPanel.position.copy(head).addScaledVector(want, 0.9).addScaledVector(rightv, 0.6); exitPanel.position.y = 1.1;
   exitPanel.lookAt(head.x, 1.4, head.z); exitPanel.visible = true;
   return true;
 }
 // rotate the viewer about the vertical axis through the person's centre (position and heading together)
 function orbitBy(ang) {
-  const c = new THREE.Vector3(meta.center[0], 0, meta.center[2]), y = rig.position.y;
+  const cc = ctr(), c = new THREE.Vector3(cc[0], 0, cc[2]), y = rig.position.y;
   rig.position.sub(c).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(c); rig.position.y = y; state.yaw += ang;
   if (exitPanel.visible) { const h = exitPanel.position.y; exitPanel.position.sub(c).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(c); exitPanel.position.y = h; exitPanel.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), ang); }
   state.orbit = ((state.orbit + ang * 180 / Math.PI) % 360 + 360) % 360;
   $('orbit').value = state.orbit; $('olabel').textContent = state.orbit.toFixed(0) + '\u00b0';
 }
 function resetView() {
-  const c = meta.center;                 // start 3 m in front of the person, on the recording camera's side
+  stage.position.set(0, 0, 0);
+  const c = ctr();                       // start 3 m in front of the person, on the recording camera's side
   const dir = facingDir();
   rig.position.set(c[0] + 3.5 * dir.x, 0, c[2] + 3.5 * dir.z);
   state.yaw = Math.atan2(dir.x, dir.z); state.pitch = renderer.xr.isPresenting ? 0 : -0.15;
@@ -245,9 +265,14 @@ addEventListener('keydown', e => {
 });
 addEventListener('keyup', e => keys[e.code] = false);
 let drag = false;
-renderer.domElement.addEventListener('pointerdown', e => { drag = true; renderer.domElement.setPointerCapture(e.pointerId); });
-renderer.domElement.addEventListener('pointerup', () => drag = false);
+function mouseRay(e) { raycaster.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera); return raycaster.ray; }
+renderer.domElement.addEventListener('pointerdown', e => {
+  renderer.domElement.setPointerCapture(e.pointerId);
+  if (meta && (mouseRay(e), raycaster.intersectObject(ringHit).length) && floorPoint(raycaster.ray, grab.last)) grab.mouse = true; else drag = true;
+});
+renderer.domElement.addEventListener('pointerup', () => { drag = false; grab.mouse = false; });
 renderer.domElement.addEventListener('pointermove', e => {
+  if (meta) { mouseRay(e); if (grab.mouse) { dragStage(raycaster.ray); return; } ring.material.color.set(raycaster.intersectObject(ringHit).length ? 0xffd040 : 0xffffff); }
   if (!drag) return;
   state.yaw -= e.movementX * 0.003; state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch - e.movementY * 0.003));
 });
@@ -290,7 +315,8 @@ renderer.setAnimationLoop(() => {
   if (!mesh) return;
   const xr = renderer.xr.isPresenting;
   rig.rotation.set(0, state.yaw, 0);
-  if (xr) { exitPanel.material.color.set(ctrls.some(ctrlHitsExit) ? 0xffd040 : 0xffffff); xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
+  if (xr) { exitPanel.material.color.set(ctrls.some(ctrlHitsExit) ? 0xffd040 : 0xffffff);
+    if (grab.ctrl) dragStage(ctrlRay(grab.ctrl)); ring.material.color.set(grab.ctrl || ctrls.some(ctrlHitsRing) ? 0xffd040 : 0xffffff); xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
   else {
     camera.position.set(0, 1.5, 0); camera.rotation.set(state.pitch, 0, 0, 'YXZ');
     const v = (keys.ShiftLeft || keys.ShiftRight ? 4 : 1.5) * dt;

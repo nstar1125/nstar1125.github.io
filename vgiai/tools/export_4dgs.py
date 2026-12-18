@@ -49,11 +49,14 @@ with torch.no_grad():
 assert rows.shape[1] == 20 and np.isfinite(rows).all()
 cams = load_json(s1 / "cameras.json")
 T, fps = int(cams["num_frames"]), float(cams["fps"])
-J = np.concatenate([np.load(s1 / "humans" / f"{p:02d}" / "smplx.npz")["joints"][:T, 0] for p in scene.pids])
+JJ = [np.load(s1 / "humans" / f"{p:02d}" / "smplx.npz")["joints"][:T] for p in scene.pids]
+J = np.concatenate([j[:, 0] for j in JJ])
+fwd = np.cross(JJ[0][:, 1] - JJ[0][:, 2], [0.0, 1.0, 0.0]).mean(0)      # (left hip - right hip) x up = facing direction
+fwd = fwd / np.linalg.norm(fwd)
 out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
 rows.astype(np.float16).tofile(out.with_suffix(".bin"))
 meta = dict(scene=root.name, count=int(len(rows)), floats_per_splat=20, dtype="float16", duration=(T - 1) / fps, fps=fps,
-            center=[float(v) for v in J.mean(0)], camera0_c2w=cams["cameras"][cams["views"][0]]["c2w"],
+            center=[float(v) for v in J.mean(0)], facing=[float(fwd[0]), 0.0, float(fwd[2])], camera0_c2w=cams["cameras"][cams["views"][0]]["c2w"],
             camera0_K=cams["cameras"][cams["views"][0]]["K"],
             size=[cams["cameras"][cams["views"][0]]["width"], cams["cameras"][cams["views"][0]]["height"]])
 out.with_suffix(".json").write_text(json.dumps(meta))

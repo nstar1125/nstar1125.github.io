@@ -23,13 +23,12 @@
 <div id="hud">
   <b>4DGS viewer</b> <span id="stat"></span><br>
   Desktop: <b>WASD</b> move, <b>Q/E</b> down/up, <b>drag</b> look, <b>Shift</b> fast, <b>Space</b> play/pause, <b>L</b> loop mode, <b>R</b> reset<br>
-  Quest: <b>Enter VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause
+  Quest: <b>Enter AR / VR</b> &middot; left stick move &middot; right stick turn / up-down &middot; trigger play/pause
 </div>
 <div id="bar"><button id="play">Pause</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel">0.00 s</span></div>
 <div id="msg">Loading&hellip;</div>
 <script type="module">
 import * as THREE from 'three';
-import { VRButton } from 'three/addons/webxr/VRButton.js';
 
 const params = new URLSearchParams(location.search);
 const SCENE = params.get('scene') || 'karina';
@@ -70,21 +69,19 @@ function halfToFloat(h) {               // IEEE 754 binary16 -> number
 }
 
 // ---------------------------------------------------------------- renderer
-const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
-renderer.setClearColor(0x000000, 1);
+renderer.setClearColor(0x000000, 0);     // transparent: passthrough in AR, the black page on desktop
 renderer.xr.enabled = true;
 renderer.xr.setReferenceSpaceType('local-floor');
 document.body.appendChild(renderer.domElement);
-document.body.appendChild(VRButton.createButton(renderer));
+
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 100);
 const rig = new THREE.Group();          // moved by WASD / thumbsticks; the XR head is relative to it
 rig.add(camera); scene.add(rig);
-const grid = new THREE.GridHelper(10, 20, 0x555555, 0x2a2a2a);
-scene.add(grid);
 
 const vert = `precision highp float; precision highp sampler2D;
 uniform mat4 modelViewMatrix, projectionMatrix;
@@ -176,13 +173,29 @@ worker.onmessage = e => {
 const state = { t: 0, playing: !params.has('paused'), dir: 1, pingpong: params.get('loop') !== 'repeat', yaw: 0, pitch: 0, sorted: -1 };
 if (params.has('t')) state.t = parseFloat(params.get('t'));
 const keys = {};
+function facingDir() {                  // horizontal direction the person faces (fallback: towards the recording camera)
+  const c = meta.center;
+  const d = meta.facing ? new THREE.Vector3(meta.facing[0], 0, meta.facing[2])
+                        : new THREE.Vector3(meta.camera0_c2w[0][3] - c[0], 0, meta.camera0_c2w[2][3] - c[2]);
+  return d.normalize();
+}
+// XR: put the viewer's head 2 m in front of the person, looking at them, wherever the headset is in the room
+function placeXR() {
+  const xc = renderer.xr.getCamera(), p = new THREE.Vector3(), f = new THREE.Vector3();
+  xc.getWorldPosition(p); xc.getWorldDirection(f); f.y = 0;
+  if (f.lengthSq() < 1e-6) return false;
+  f.normalize();
+  const d = facingDir(), want = d.clone().negate();
+  const ang = Math.atan2(f.z * want.x - f.x * want.z, f.x * want.x + f.z * want.z);   // rotation about +Y taking f to want
+  rig.position.sub(p).applyAxisAngle(new THREE.Vector3(0, 1, 0), ang).add(p); state.yaw += ang;
+  rig.position.x += meta.center[0] + 2 * d.x - p.x; rig.position.z += meta.center[2] + 2 * d.z - p.z; rig.position.y = 0;
+  return true;
+}
 function resetView() {
   const c = meta.center;                 // start 3 m in front of the person, on the recording camera's side
-  const cam = new THREE.Vector3(meta.camera0_c2w[0][3], 0, meta.camera0_c2w[2][3]);
-  const dir = cam.sub(new THREE.Vector3(c[0], 0, c[2])).normalize();
+  const dir = facingDir();
   rig.position.set(c[0] + 3.5 * dir.x, 0, c[2] + 3.5 * dir.z);
   state.yaw = Math.atan2(dir.x, dir.z); state.pitch = renderer.xr.isPresenting ? 0 : -0.15;
-  grid.position.set(c[0], 0, c[2]);
 }
 addEventListener('keydown', e => {
   keys[e.code] = true;
@@ -204,7 +217,7 @@ $('play').textContent = state.playing ? 'Pause' : 'Play';
 $('play').onclick = togglePlay;
 $('seek').oninput = e => { state.t = parseFloat(e.target.value); };
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
-renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = 'none'; state.pitch = 0; });
+renderer.xr.addEventListener('sessionstart', () => { $('hud').style.display = $('bar').style.display = 'none'; state.pitch = 0; state.place = 3; });
 renderer.xr.addEventListener('sessionend', () => { $('hud').style.display = ''; $('bar').style.display = 'flex'; });
 
 let trig = false, snap = false;
@@ -241,7 +254,7 @@ renderer.setAnimationLoop(() => {
   if (!mesh) return;
   const xr = renderer.xr.isPresenting;
   rig.rotation.set(0, state.yaw, 0);
-  if (xr) xrInput(dt);
+  if (xr) { xrInput(dt); if (state.place > 0 && --state.place === 0 && !placeXR()) state.place = 1; }
   else {
     camera.position.set(0, 1.5, 0); camera.rotation.set(state.pitch, 0, 0, 'YXZ');
     const v = (keys.ShiftLeft || keys.ShiftRight ? 4 : 1.5) * dt;
@@ -277,6 +290,23 @@ renderer.setAnimationLoop(() => {
     $('stat').textContent = `· ${meta.scene} · ${MAXDRAW.n.toLocaleString()} / ${meta.count.toLocaleString()} splats · ${fpsV.toFixed(0)} fps · ${state.pingpong ? 'ping-pong' : 'repeat'}`;
   }
 });
+// ---------------------------------------------------------------- XR button: passthrough AR when available, else VR
+(async () => {
+  const b = document.createElement('button');
+  b.style.cssText = 'position:fixed;bottom:16px;left:50%;transform:translateX(-50%);padding:10px 18px;border:1px solid #fff;border-radius:6px;background:rgba(0,0,0,.4);color:#fff;font:13px sans-serif;cursor:pointer';
+  document.body.appendChild(b);
+  const ok = async m => { try { return !!navigator.xr && await navigator.xr.isSessionSupported(m); } catch { return false; } };
+  const mode = params.get('xr') === 'vr' ? 'immersive-vr' : (await ok('immersive-ar')) ? 'immersive-ar' : (await ok('immersive-vr')) ? 'immersive-vr' : null;
+  if (!mode) { b.textContent = 'XR NOT SUPPORTED'; b.disabled = true; b.style.opacity = .5; return; }
+  b.textContent = mode === 'immersive-ar' ? 'ENTER AR' : 'ENTER VR';
+  let session = null;
+  b.onclick = async () => {
+    if (session) { session.end(); return; }
+    session = await navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor'] });
+    session.addEventListener('end', () => { session = null; b.textContent = mode === 'immersive-ar' ? 'ENTER AR' : 'ENTER VR'; });
+    await renderer.xr.setSession(session); b.textContent = 'EXIT';
+  };
+})();
 load().catch(e => { $('msg').textContent = 'Failed to load: ' + e.message; console.error(e); });
 </script>
 </body>

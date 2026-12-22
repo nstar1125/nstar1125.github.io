@@ -39,16 +39,16 @@ const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- sort worker: depth order of the splats alive at time t
 const workerSrc = `
-let pos, vel, t0, ts, gate, op, N = 0, depth, order, counts = new Uint32Array(65536);
+let pos, vel, t0, ts, gate, op, cut = 0, N = 0, depth, order, counts = new Uint32Array(65536);
 onmessage = e => {
   const m = e.data;
-  if (m.init) { ({pos, vel, t0, ts, gate, op} = m); N = t0.length; depth = new Float32Array(N); order = new Uint32Array(N); return; }
+  if (m.init) { ({pos, vel, t0, ts, gate, op} = m); cut = m.cut || 0; N = t0.length; depth = new Float32Array(N); order = new Uint32Array(N); return; }
   const [dx, dy, dz] = m.dir, t = m.t;
   let n = 0, lo = Infinity, hi = -Infinity;
   for (let i = 0; i < N; i++) {
     const dt = t - t0[i], u = dt / ts[i];
-    const a = op[i] * (gate[i] + (1 - gate[i]) * Math.exp(-0.5 * u * u));
-    if (a < 0.004) continue;
+    const w = gate[i] + (1 - gate[i]) * Math.exp(-0.5 * u * u), a = op[i] * w;
+    if (a < 0.004 || w < cut) continue;
     const d = (pos[3*i] + vel[3*i] * dt) * dx + (pos[3*i+1] + vel[3*i+1] * dt) * dy + (pos[3*i+2] + vel[3*i+2] * dt) * dz;
     depth[n] = d; order[n++] = i;
     if (d < lo) lo = d; if (d > hi) hi = d;
@@ -152,18 +152,18 @@ for (let i = 0; i < 2; i++) {
 
 const vert = `precision highp float; precision highp sampler2D;
 uniform mat4 modelViewMatrix, projectionMatrix;
-uniform sampler2D data; uniform float texW; uniform float time; uniform vec2 pixel;   // pixel = 2 / viewport size
+uniform sampler2D data; uniform float texW; uniform float time; uniform float cut; uniform vec2 pixel;   // pixel = 2 / viewport size
 in vec3 position; in float splat;
 out vec4 vColor; out vec2 vPos;
 vec4 texel(float i, int k) { int j = int(i) * 5 + k; int w = int(texW); return texelFetch(data, ivec2(j % w, j / w), 0); }
 void main() {
   vec4 a = texel(splat, 0), b = texel(splat, 1), c = texel(splat, 2), d = texel(splat, 3), e = texel(splat, 4);
-  float dt = time - a.w, u = dt / b.w;
-  float alpha = d.w * (d.z + (1.0 - d.z) * exp(-0.5 * u * u));
+  float dt = (time - a.w) - e.w, u = dt / b.w;                    // t0 = a.w + e.w (e.w: what float16 cannot hold, 0 in older files)
+  float wt = d.z + (1.0 - d.z) * exp(-0.5 * u * u), alpha = d.w * wt;
   vec4 cam = modelViewMatrix * vec4(a.xyz + b.xyz * dt, 1.0);
   vec4 clip = projectionMatrix * cam;
   gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
-  if (alpha < 0.004 || clip.w < 0.05 || abs(clip.x) > 1.3 * clip.w || abs(clip.y) > 1.3 * clip.w) return;
+  if (alpha < 0.004 || wt < cut || clip.w < 0.05 || abs(clip.x) > 1.3 * clip.w || abs(clip.y) > 1.3 * clip.w) return;
   mat3 S = mat3(c.x, c.y, c.z, c.y, c.w, d.x, c.z, d.x, d.y) * 1e-4;            // world covariance, m^2
   float fx = projectionMatrix[0][0], fy = projectionMatrix[1][1], z = -cam.z;
   // d(ndc)/d(camera xyz): x_ndc = fx x / z', y_ndc = fy y / z', z' = -z_cam (ignores an off-centre projection)
@@ -206,11 +206,11 @@ async function load() {
         gate = new Float32Array(N), op = new Float32Array(N);
   const lut = new Float32Array(65536); for (let i = 0; i < 65536; i++) lut[i] = halfToFloat(i);
   for (let i = 0, o = 0; i < N; i++, o += FPS) {
-    pos[3*i] = lut[h[o]]; pos[3*i+1] = lut[h[o+1]]; pos[3*i+2] = lut[h[o+2]]; t0[i] = lut[h[o+3]];
+    pos[3*i] = lut[h[o]]; pos[3*i+1] = lut[h[o+1]]; pos[3*i+2] = lut[h[o+2]]; t0[i] = lut[h[o+3]] + lut[h[o+19]];
     vel[3*i] = lut[h[o+4]]; vel[3*i+1] = lut[h[o+5]]; vel[3*i+2] = lut[h[o+6]]; ts[i] = lut[h[o+7]];
     gate[i] = lut[h[o+14]]; op[i] = lut[h[o+15]];
   }
-  worker.postMessage({ init: true, pos, vel, t0, ts, gate, op }, [pos.buffer, vel.buffer, t0.buffer, ts.buffer, gate.buffer, op.buffer]);
+  worker.postMessage({ init: true, pos, vel, t0, ts, gate, op, cut: meta.marginal_threshold || 0 }, [pos.buffer, vel.buffer, t0.buffer, ts.buffer, gate.buffer, op.buffer]);
 
   const geo = new THREE.InstancedBufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-2, -2, 0, 2, -2, 0, 2, 2, 0, -2, 2, 0]), 3));
@@ -218,7 +218,7 @@ async function load() {
   indexAttr = new THREE.InstancedBufferAttribute(new Float32Array(N), 1); indexAttr.setUsage(THREE.DynamicDrawUsage);
   geo.setAttribute('splat', indexAttr);
   geo.instanceCount = 0;
-  uniforms = { data: { value: tex }, texW: { value: texW }, time: { value: 0 }, pixel: { value: new THREE.Vector2(2 / innerWidth, 2 / innerHeight) } };
+  uniforms = { data: { value: tex }, texW: { value: texW }, time: { value: 0 }, cut: { value: meta.marginal_threshold || 0 }, pixel: { value: new THREE.Vector2(2 / innerWidth, 2 / innerHeight) } };
   mesh = new THREE.Mesh(geo, new THREE.RawShaderMaterial({
     vertexShader: vert, fragmentShader: frag, uniforms, glslVersion: THREE.GLSL3, transparent: true, side: THREE.DoubleSide, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
@@ -359,14 +359,16 @@ renderer.setAnimationLoop(() => {
     if (state.pingpong) { if (state.t > duration) { state.t = duration; state.dir = -1; } if (state.t < 0) { state.t = 0; state.dir = 1; } }
     else { state.dir = 1; if (state.t > duration) state.t = 0; }
   }
-  uniforms.time.value = state.t;
+  // scenes whose Gaussians live for about one frame step on the frame grid, and draw the time the splat list was sorted for
+  const tq = meta.snap_fps ? Math.min(Math.round(state.t * meta.snap_fps) / meta.snap_fps, duration) : state.t;
+  uniforms.time.value = meta.snap_fps && state.sorted >= 0 ? state.sorted : tq;
   // sort for the current time and view direction (one request in flight)
   scene.updateMatrixWorld();
   const cam = xr ? renderer.xr.getCamera() : camera;
   cam.getWorldDirection(tmpDir); tmpDir.applyAxisAngle(camera.up, -stage.rotation.y);     // view direction in the stage frame
-  if (!sorting && (Math.abs(state.t - lastSort.t) > 1e-4 || tmpDir.dot(lastSort.dir) < 0.9995)) {
-    sorting = true; lastSort.t = state.t; lastSort.dir.copy(tmpDir);
-    worker.postMessage({ t: state.t, dir: [tmpDir.x, tmpDir.y, tmpDir.z] });
+  if (!sorting && (Math.abs(tq - lastSort.t) > 1e-4 || tmpDir.dot(lastSort.dir) < 0.9995)) {
+    sorting = true; lastSort.t = tq; lastSort.dir.copy(tmpDir);
+    worker.postMessage({ t: tq, dir: [tmpDir.x, tmpDir.y, tmpDir.z] });
   }
   if (xr) { const vp = renderer.xr.getCamera().cameras[0]?.viewport; if (vp) uniforms.pixel.value.set(2 / vp.z, 2 / vp.w); }
   else { const s = renderer.getDrawingBufferSize(new THREE.Vector2()); uniforms.pixel.value.set(2 / s.x, 2 / s.y); }

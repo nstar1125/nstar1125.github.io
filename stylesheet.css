@@ -182,13 +182,22 @@ h2 {
   font-weight: bold;
 }
 
-/* Experience: logo and text */
+/* Experience: logo and text. Every logo sits in a box of the same shape;
+   "emblem" adds the margin that the wordmark files already contain. */
 .job {
   display: grid;
   grid-template-columns: 170px 1fr;
   gap: 20px;
   align-items: center;
   margin-bottom: 12px;
+}
+.logo {
+  width: 100%;
+  aspect-ratio: 1080 / 608;
+  object-fit: contain;
+}
+.logo.emblem {
+  padding: 6% 0;
 }
 .job .detail {
   margin-top: 8px;
